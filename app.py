@@ -1,35 +1,44 @@
 from datetime import datetime, timezone
-import random
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["GET"],
+    allow_methods=["*"],  # แก้จาก ["GET"] เป็น ["*"] เพื่อให้รับ POST ได้
     allow_headers=["*"],
 )
 
+# โครงสร้างข้อมูลที่ ESP32 ส่งเข้ามา
+class SensorData(BaseModel):
+    station_id: str
+    name: str
+    temperature_c: float
+    humidity_pct: float
+    pressure_hpa: float
+    msl_pressure_hpa: float
 
-def make_station_reading(station_id: str, name: str, base_temp: float):
-  return {
-      "station_id": station_id,
-      "name": name,
-      "timestamp": datetime.now(timezone.utc).isoformat(),
-      "temperature_c": round(base_temp + random.uniform(-1.2, 1.2), 1),
-      "humidity_pct": round(random.uniform(60.0, 82.0), 1),
-      "pressure_hpa": round(random.uniform(1006.0, 1013.0), 1),
-      
-  }
+# ตัวแปรเก็บข้อมูลล่าสุดที่ได้รับจาก ESP32
+latest_readings = {}
 
+# 1. ช่องทางสำหรับ ESP32 ส่งข้อมูลเข้ามา (POST)
+@app.post("/api/stations/update")
+def update_station_data(data: SensorData):
+    latest_readings[data.station_id] = {
+        "station_id": data.station_id,
+        "name": data.name,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "temperature_c": round(data.temperature_c, 1),
+        "humidity_pct": round(data.humidity_pct, 1),
+        "pressure_hpa": round(data.pressure_hpa, 1),
+        "msl_pressure_hpa": round(data.msl_pressure_hpa, 1),
+    }
+    return {"status": "success", "received": latest_readings[data.station_id]}
 
+# 2. ช่องทางสำหรับหน้าเว็บดึงข้อมูลล่าสุดไปแสดง (GET)
 @app.get("/api/stations/latest")
 def get_latest_stations():
-  return {
-      "stations": [
-          make_station_reading("ST-01", "สถานีจำลอง 1", 29.5),
-          make_station_reading("ST-02", "สถานีจำลอง 2", 28.2),
-      ]
-  }
+    return {"stations": list(latest_readings.values())}
