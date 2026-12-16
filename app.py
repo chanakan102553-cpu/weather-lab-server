@@ -1,15 +1,20 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-import sqlite3
+import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+import psycopg
+from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 THAI_TZ = timezone(timedelta(hours=7))
 TARGET_HOURS = [1, 4, 7, 10, 13, 16, 19, 22]
 RETENTION_DAYS = 3
-DB_PATH = "weather.db"
+
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("กรุณาตั้งค่า Environment Variable ชื่อ DATABASE_URL บน Render")
 
 
 class SensorData(BaseModel):
@@ -22,51 +27,50 @@ class SensorData(BaseModel):
 
 
 def get_conn():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
 
 
 def init_db():
     with get_conn() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS latest_stations (
-                station_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                timestamp TEXT NOT NULL,
-                date_str TEXT NOT NULL,
-                time_slot TEXT NOT NULL,
-                temperature_c REAL NOT NULL,
-                humidity_pct REAL NOT NULL,
-                pressure_hpa REAL NOT NULL,
-                msl_pressure_hpa REAL NOT NULL
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS history_records (
-                slot_key TEXT PRIMARY KEY,
-                station_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                timestamp TEXT NOT NULL,
-                date_str TEXT NOT NULL,
-                time_slot TEXT NOT NULL,
-                temperature_c REAL NOT NULL,
-                humidity_pct REAL NOT NULL,
-                pressure_hpa REAL NOT NULL,
-                msl_pressure_hpa REAL NOT NULL
-            )
-        """)
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS latest_stations (
+                    station_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    date_str TEXT NOT NULL,
+                    time_slot TEXT NOT NULL,
+                    temperature_c DOUBLE PRECISION NOT NULL,
+                    humidity_pct DOUBLE PRECISION NOT NULL,
+                    pressure_hpa DOUBLE PRECISION NOT NULL,
+                    msl_pressure_hpa DOUBLE PRECISION NOT NULL
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS history_records (
+                    slot_key TEXT PRIMARY KEY,
+                    station_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    date_str TEXT NOT NULL,
+                    time_slot TEXT NOT NULL,
+                    temperature_c DOUBLE PRECISION NOT NULL,
+                    humidity_pct DOUBLE PRECISION NOT NULL,
+                    pressure_hpa DOUBLE PRECISION NOT NULL,
+                    msl_pressure_hpa DOUBLE PRECISION NOT NULL
+                )
+            """)
 
 
 def cleanup_expired_history(now_thai: datetime) -> int:
-    # เก็บ 3 วันรวมวันนี้ เช่น วันที่ 15 เก็บวันที่ 13, 14, 15 -> ลบวันที่เก่ากว่า (วันนี้ - 2 วัน)
     cutoff_date = (now_thai - timedelta(days=RETENTION_DAYS - 1)).strftime("%Y-%m-%d")
     with get_conn() as conn:
-        cur = conn.execute(
-            "DELETE FROM history_records WHERE date_str < ?",
-            (cutoff_date,),
-        )
-        return cur.rowcount
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM history_records WHERE date_str < %s",
+                (cutoff_date,),
+            )
+            return cur.rowcount
 
 
 @asynccontextmanager
@@ -84,6 +88,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get("/")
+def root():
+    return {"status": "ok", "message": "Weather API (PostgreSQL) is running"}
 
 
 @app.post("/api/stations/update")
@@ -105,46 +114,24 @@ def update_station_data(data: SensorData):
     }
 
     with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO latest_stations (
-                station_id, name, timestamp, date_str, time_slot,
-                temperature_c, humidity_pct, pressure_hpa, msl_pressure_hpa
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(station_id) DO UPDATE SET
-                name = excluded.name,
-                timestamp = excluded.timestamp,
-                date_str = excluded.date_str,
-                time_slot = excluded.time_slot,
-                temperature_c = excluded.temperature_c,
-                humidity_pct = excluded.humidity_pct,
-                pressure_hpa = excluded.pressure_hpa,
-                msl_pressure_hpa = excluded.msl_pressure_hpa
-            """,
-            (
-                record["station_id"],
-                record["name"],
-                record["timestamp"],
-                record["date_str"],
-                record["time_slot"],
-                record["temperature_c"],
-                record["humidity_pct"],
-                record["pressure_hpa"],
-                record["msl_pressure_hpa"],
-            ),
-        )
-
-        if now_thai.hour in TARGET_HOURS:
-            slot_key = f"{date_str}_{time_slot}_{data.station_id}"
-            conn.execute(
+        with conn.cursor() as cur:
+            cur.execute(
                 """
-                INSERT OR IGNORE INTO history_records (
-                    slot_key, station_id, name, timestamp, date_str, time_slot,
+                INSERT INTO latest_stations (
+                    station_id, name, timestamp, date_str, time_slot,
                     temperature_c, humidity_pct, pressure_hpa, msl_pressure_hpa
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (station_id) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    timestamp = EXCLUDED.timestamp,
+                    date_str = EXCLUDED.date_str,
+                    time_slot = EXCLUDED.time_slot,
+                    temperature_c = EXCLUDED.temperature_c,
+                    humidity_pct = EXCLUDED.humidity_pct,
+                    pressure_hpa = EXCLUDED.pressure_hpa,
+                    msl_pressure_hpa = EXCLUDED.msl_pressure_hpa
                 """,
                 (
-                    slot_key,
                     record["station_id"],
                     record["name"],
                     record["timestamp"],
@@ -157,6 +144,30 @@ def update_station_data(data: SensorData):
                 ),
             )
 
+            if now_thai.hour in TARGET_HOURS:
+                slot_key = f"{date_str}_{time_slot}_{data.station_id}"
+                cur.execute(
+                    """
+                    INSERT INTO history_records (
+                        slot_key, station_id, name, timestamp, date_str, time_slot,
+                        temperature_c, humidity_pct, pressure_hpa, msl_pressure_hpa
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (slot_key) DO NOTHING
+                    """,
+                    (
+                        slot_key,
+                        record["station_id"],
+                        record["name"],
+                        record["timestamp"],
+                        record["date_str"],
+                        record["time_slot"],
+                        record["temperature_c"],
+                        record["humidity_pct"],
+                        record["pressure_hpa"],
+                        record["msl_pressure_hpa"],
+                    ),
+                )
+
     deleted_count = cleanup_expired_history(now_thai)
     return {
         "status": "success",
@@ -168,26 +179,30 @@ def update_station_data(data: SensorData):
 @app.get("/api/stations/latest")
 def get_latest_stations():
     with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT station_id, name, timestamp, date_str, time_slot,
-                   temperature_c, humidity_pct, pressure_hpa, msl_pressure_hpa
-            FROM latest_stations
-            """
-        ).fetchall()
-    return {"stations": [dict(r) for r in rows]}
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT station_id, name, timestamp, date_str, time_slot,
+                       temperature_c, humidity_pct, pressure_hpa, msl_pressure_hpa
+                FROM latest_stations
+                """
+            )
+            rows = cur.fetchall()
+    return {"stations": rows}
 
 
 @app.get("/api/stations/history")
 def get_station_history():
     cleanup_expired_history(datetime.now(THAI_TZ))
     with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT station_id, name, timestamp, date_str, time_slot,
-                   temperature_c, humidity_pct, pressure_hpa, msl_pressure_hpa
-            FROM history_records
-            ORDER BY date_str DESC, time_slot DESC
-            """
-        ).fetchall()
-    return {"history": [dict(r) for r in rows]}
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT station_id, name, timestamp, date_str, time_slot,
+                       temperature_c, humidity_pct, pressure_hpa, msl_pressure_hpa
+                FROM history_records
+                ORDER BY date_str DESC, time_slot DESC
+                """
+            )
+            rows = cur.fetchall()
+    return {"history": rows}
